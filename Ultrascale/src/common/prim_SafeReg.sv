@@ -22,8 +22,8 @@
 module prim_SafeReg
   #(
     parameter  int                ADDR_W   = 5             , // Address port width
-    parameter  int                DATA_W   = 32            , // Data I/O port width
-    parameter  int                SLICE_W  = 8             , // Slice width
+    parameter  int                DATA_W   = 8            , // Data I/O port width
+    parameter  int                SLICE_W  = 2             , // Slice width
     parameter  logic [ADDR_W-1:0] ADDR_VAL = 5'h00         , // Register address in the SPI map
     localparam int                DATA_SW  = DATA_W/SLICE_W
   )

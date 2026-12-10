@@ -81,6 +81,34 @@ module Interface_SPI_Slave
     output logic [ MAX_DW-1:0] Data_o              // Incoming (MOSI) packed data
   );
   
+  //--------------------------------------------------------------------------
+  // Input synching
+  //--------------------------------------------------------------------------
+  
+  logic IN_CS   ;
+  logic IN_SCLK ;
+  logic IN_MOSI ;
+  
+  always_ff @(posedge CLK_i)
+  begin
+    if(RST_i)
+    begin
+      IN_CS   <= ~MODE_TYP_CS;
+      IN_SCLK <= DEFAULT_SCLK;
+      IN_MOSI <= 1'b0;
+    end
+    else
+    begin
+      IN_CS   <= CS_i  ;
+      IN_SCLK <= SCLK_i;
+      IN_MOSI <= MOSI_i;
+    end
+  end
+  
+  
+  //--------------------------------------------------------------------------
+  // Shift register I/O definition
+  //--------------------------------------------------------------------------
   
   typedef struct
   {
@@ -107,10 +135,24 @@ module Interface_SPI_Slave
   } srego_t;
   srego_t OData;
   
+  
+  //--------------------------------------------------------------------------
+  // Settings buffering and interpreting
+  //--------------------------------------------------------------------------
+  
   logic [2:0] SET_SPI_Mode  ; // Routing
   logic       SET_Preload   ; // '1' - preload needed
   logic       SET_RX_Edge   ; // '0' - posedge, '1' - negedge
   logic       SET_TX_Edge   ; // '0' - posedge, '1' - negedge
+  
+  // Buffered settings
+  logic               SB_MSB     ;
+  logic               SB_Preload ;
+  logic               SB_RX_Edge ;
+  logic               SB_TX_Edge ;
+  logic               SB_CS_POL  ;
+  logic [MAX_DBW-1:0] SB_DATAW   ;
+  logic [ MAX_DW-1:0] MSB_Flag   ;
   
   always_comb
   begin:spimode_comb
@@ -126,15 +168,6 @@ module Interface_SPI_Slave
       default : {SET_Preload, SET_RX_Edge, SET_TX_Edge} = 3'b0_00; // ERR
     endcase
   end
-  
-  // Buffered settings
-  logic               SB_MSB     ;
-  logic               SB_Preload ;
-  logic               SB_RX_Edge ;
-  logic               SB_TX_Edge ;
-  logic               SB_CS_POL  ;
-  logic [MAX_DBW-1:0] SB_DATAW   ;
-  
   
   generate
     if(MODE_VAR_WORD)
@@ -206,8 +239,6 @@ module Interface_SPI_Slave
     end
   endgenerate
   
-  logic [MAX_DW-1:0] MSB_Flag;
-  
   prim_OneHot_Conv 
   #(
     .BIN_W (MAX_DBW), // binary input width (derived, normally leave default)
@@ -218,6 +249,7 @@ module Interface_SPI_Slave
     .Binary_i (SB_DATAW - 1'd1), // normal (binary-encoded) input, valid range 0 .. OUT_W-1
     .OneHot_o (MSB_Flag       )  // one-hot output: onehot_out[bin_in] = 1'b1
   );
+  
   
   //------------------------------------------------------------------------------------------
   // CS detection
@@ -232,9 +264,9 @@ module Interface_SPI_Slave
   
   always_comb
   begin
-    CS_Active  = (CS_i == SB_CS_POL);
-    CS_EdgeP   = ~CS_Buf &  CS_i;
-    CS_EdgeN   =  CS_Buf & ~CS_i;
+    CS_Active  = (IN_CS == SB_CS_POL);
+    CS_EdgeP   = ~CS_Buf &  IN_CS;
+    CS_EdgeN   =  CS_Buf & ~IN_CS;
     CS_Start   = (SB_CS_POL)? CS_EdgeP : CS_EdgeN;
     CS_End     = (SB_CS_POL)? CS_EdgeN : CS_EdgeP;
   end
@@ -244,7 +276,7 @@ module Interface_SPI_Slave
     if(RST_i)
       CS_Buf <= ~MODE_TYP_CS;
     else
-      CS_Buf <= CS_i;
+      CS_Buf <= IN_CS;
   end
   
   
@@ -260,8 +292,8 @@ module Interface_SPI_Slave
   
   always_comb
   begin
-    SCLK_EdgeP = ~SCLK_Buf &  SCLK_i & CS_Active;
-    SCLK_EdgeN =  SCLK_Buf & ~SCLK_i & CS_Active;
+    SCLK_EdgeP = ~SCLK_Buf &  IN_SCLK & CS_Active;
+    SCLK_EdgeN =  SCLK_Buf & ~IN_SCLK & CS_Active;
     TX_Latch   = (SB_TX_Edge)? SCLK_EdgeN : SCLK_EdgeP;
     RX_Latch   = (SB_RX_Edge)? SCLK_EdgeN : SCLK_EdgeP;
   end
@@ -271,7 +303,7 @@ module Interface_SPI_Slave
     if(RST_i)
       SCLK_Buf <= DEFAULT_SCLK;
     else
-      SCLK_Buf <= SCLK_i;
+      SCLK_Buf <= IN_SCLK;
   end
   
   //------------------------------------------------------------------------------------------
@@ -349,8 +381,8 @@ module Interface_SPI_Slave
   begin
     IData.CE    = RX_Latch    ;
     IData.L     = 1'b0        ;
-    IData.SLI   = MOSI_i      ;
-    IData.SRI   = MOSI_i      ;
+    IData.SLI   = IN_MOSI     ;
+    IData.SRI   = IN_MOSI     ;
     IData.LEFT  = SB_MSB      ;
     IData.D     = '{default:0};
   end

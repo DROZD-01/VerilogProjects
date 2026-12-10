@@ -1,14 +1,14 @@
 `timescale 1ns / 1ps
 //////////////////////////////////////////////////////////////////////////////////
-// Company: 
-// Engineer: 
-// 
-// Create Date: 11/26/2026 
-// Design Name: 
+// Company:
+// Engineer:
+//
+// Create Date: 11/26/2026
+// Design Name:
 // Module Name: prim_BiSS_SSI_TX_Ser
-// Project Name: 
-// Target Devices: 
-// Tool Versions: 
+// Project Name:
+// Target Devices: GOWIN GW1N / GW2A (LUT4-based)
+// Tool Versions:
 // Description: SL frame engine of the BiSS-C/SSI transmitter (slave).
 //              Generates the sensor data frame (SCD frame) of the "BiSS C
 //              Protocol Description" on SLO, launched at every MA edge of the
@@ -16,30 +16,51 @@
 //                BiSS: LAT -> ACK='0' -> STR='1' -> CDS -> PDU[MSB..LSB] ->
 //                      CRC[MSB..LSB] (inverted) -> STOP='0' at STP -> fill '0'
 //                SSI : PDU[MSB..LSB] -> fill '0'   (no header, no CRC)
-//              Timing-critical paths are kept shallow for high FMAX:
-//              - The SL launch path is only  edge-sync -> bit-index mux -> SL
-//                register (slave delay D = 3 CLK).
-//              - The frame word is pre-assembled in a wide shift register: the
-//                PDU is captured at the CDS launch edge (= LAT + 2T, matching
-//                the protocol minimum processing time tbusy of two clocks), the
-//                CRC engines run one beat in the background and patch the CRC
-//                field into the tail of the shift register two CLK later, so
-//                the CRC math never sits in the launch path.
-//              - The CDS bit is a registered value that was already decided at
-//                the previous frame's timeout (control communication responds
-//                at the beginning of the next BiSS cycle), so it is stable for
-//                the whole frame.
-//              Over-clocking beyond STP is answered with '0' (timeout bits) and
-//              optionally flagged after "SET_Limit_HalfMA_i" extra clocked bit slots.
-//              A timeout while the frame is still incomplete aborts it and
-//              raises the frame watchdog error.
-// 
+//
+//              FMAX architecture (optimized for short LUT4 cascades):
+//              - The SL launch path contains no arithmetic and no wide
+//                comparators at all. SS_SL is loaded from a 4:1 mux whose
+//                inputs are registers only:
+//                  DATA phase -> FrameSR MSB   (direct flip-flop)
+//                  HDR  phase -> HdrSR[1]      (direct flip-flop)
+//                  IDLE       -> IdleOut_q     (pre-decided idle/first bit)
+//                  STOP/FILL  -> constant '0'
+//                The only logic on the path is the launch-edge strobe itself
+//                (sync FFs -> 1 LUT) driving the clock enable.
+//              - No bit-index comparisons anywhere: the frame position is
+//                tracked by one-hot phase registers plus down-counters
+//                (HdrRemain, DataLeft, PduRemain, OvrRemain) whose terminal
+//                conditions are equality-to-constant (1-LUT deep), not
+//                variable-operand comparators. Frame geometry (PduTotalLen_q,
+//                CrcActive_q) is precomputed in registers off the launch path.
+//              - Per-edge strobes are pre-decoded one edge ahead into
+//                registers (LatchDue, RspGo_q, IdleOut_q), so the edge cycle
+//                only ANDs registered flags with the launch strobe.
+//              - The frame word is pre-assembled in the wide FrameSR: the PDU
+//                is captured at the CDS launch edge (= LAT + 2T, matching the
+//                protocol minimum processing time), the CRC engines run one
+//                beat in the background and patch the CRC field into the tail
+//                of FrameSR two CLK later, so the CRC math never sits in the
+//                launch path.
+//              - Settings (SET_*) are latched locally at the frame boundary
+//                (slave timeout expiry or Start_i), the same snapshot event
+//                the companion master prim_BiSS_SSI_RX uses.
+//              Over-clocking beyond STP is answered with '0' (timeout bits)
+//              and optionally flagged after "SET_Limit_HalfMA_i" extra clocked
+//              bit slots. A timeout while the frame is still incomplete
+//              aborts it and raises the frame watchdog error; a frame that
+//              never saw a second launch edge (phantom start after a CDM
+//              release) is discarded silently, mirroring the reference.
+//
 // Dependencies: prim_CRC_Calculator
-// 
+//
 // Revision:
+// Revision 0.02 - GOWIN FMAX refactor: phase/shift-register launch path,
+//                 down-counter bookkeeping, pre-decoded per-edge strobes,
+//                 settings latching moved into this module.
 // Revision 0.01 - File Created
 // Additional Comments:
-// 
+//
 //////////////////////////////////////////////////////////////////////////////////
 
 module prim_BiSS_SSI_TX_Ser
@@ -54,16 +75,17 @@ module prim_BiSS_SSI_TX_Ser
     parameter int                   WIDTH_LIMHALFM = 16             // Over-clock tolerance width [h[launch edges]
   )
   (
-    input  logic                  RST_i                , // 
-    input  logic                  CLK_i                , // 
-    // Settings (snapshot domain)
+    input  logic                  RST_i                , //
+    input  logic                  CLK_i                , //
+    // Live settings (latched internally at the frame boundary)
+    input  logic                  Start_i              , // Snapshot strobe (single-exchange arm)
     input  logic                  SET_InterfaceMode_i  , // '1' - SSI, '0' - BiSS
     input  logic                  SET_EN_BiSS_CRC_i    , // BiSS: append CRC
     input  logic                  SET_CRC_InclCDS_i    , // 1: CRC covers CDS bit as well as PDU
     input  logic                  SET_Lvl_SL_Idle_i    , // SL level while idle
     input  logic [WIDTH_PDUBIT-1:0] SET_PDUBits_i      , // PDU width [bits]
     input  logic [WIDTH_LIMHALFM-1:0] SET_Limit_HalfMA_i, // Over-clock tolerance [h[launch edges], 0 = infinite
-    input  logic                  SET_FSM_Enable_i     , // Global enable (snapshot domain)
+    input  logic                  SET_FSM_Enable_i     , // Global enable
     input  logic                  SET_FSM_Continuous_i , // Answer every MA burst forever
     input  logic                  StartPending_i       , // One-shot exchange armed
     input  logic                  CDM_Busy_i           , // Control-communication transaction active
@@ -75,7 +97,7 @@ module prim_BiSS_SSI_TX_Ser
     input  logic                  CDS_Bit_i            , // CDS bit of this frame (stable from frame start)
     // MA monitor events
     input  logic                  MA_LaunchEdge_i      , // Comb strobe: MA edge the TX launches on
-    input  logic                  FR_Start_i           , // Comb strobe: first launch edge after re-arm (LAT)
+    input  logic                  StartArmed_i         , // Reg: the next launch edge starts a frame (re-armed)
     input  logic                  TO_Expire_i          , // Pulse: slave timeout expired
     // Outputs
     output logic                  FR_Rsp_o             , // Pulse: this frame is being responded to
@@ -84,121 +106,171 @@ module prim_BiSS_SSI_TX_Ser
     output logic                  Err_Overrun_o        , // Pulse: MA clocked beyond the frame limit
     output logic                  SS_SL                  // Master <- Slave data line
   );
-  
-  localparam int SR_W          = MAX_PDUBIT + VAL_CRCBIT;          // Frame shift register width
-  localparam int MAX_FRAMEBIT  = 3 + MAX_PDUBIT + VAL_CRCBIT;      // ACK + STR + CDS + PDU + CRC
-  localparam int WIDTH_FRAMEBIT = $clog2(MAX_FRAMEBIT + 1);
-  
+
+  localparam int SR_W          = MAX_PDUBIT + VAL_CRCBIT;     // Frame shift register width
+  localparam int WIDTH_DATALEN = $clog2(SR_W + 1)           ; // Data-phase length counter width
+
+  // One-hot frame phase encoding: direct register bits in all launch-edge
+  // strobes (no decoder in the enable paths)
+  localparam logic [4:0] PH_IDLE = 5'b00001;
+  localparam logic [4:0] PH_HDR  = 5'b00010;
+  localparam logic [4:0] PH_DATA = 5'b00100;
+  localparam logic [4:0] PH_STOP = 5'b01000;
+  localparam logic [4:0] PH_FILL = 5'b10000;
+  localparam int PH_IX_IDLE = 0;
+  localparam int PH_IX_HDR  = 1;
+  localparam int PH_IX_DATA = 2;
+  localparam int PH_IX_STOP = 3;
+  localparam int PH_IX_FILL = 4;
+
   //--------------------------------------------------------------------
-  // Frame geometry
+  // Settings snapshot (frame boundary). Reset defaults follow the
+  // official "BiSS C Protocol Description": SL idles at '1'.
   //--------------------------------------------------------------------
-  
-  logic [WIDTH_FRAMEBIT-1:0] FrameLen; // Total launched bits incl. header, excl. STOP
-  
+
+  logic                      SetR_SsiMode   ; //
+  logic                      SetR_CrcEn     ; //
+  logic                      SetR_CrcInclCds; //
+  logic                      SetR_IdleLvl   ; //
+  logic [WIDTH_PDUBIT-1:0]   SetR_PduLen    ; //
+  logic [WIDTH_LIMHALFM-1:0] SetR_OvrLimit  ; //
+  logic                      SetR_En        ; //
+  logic                      SetR_Continuous; //
+
+  always_ff @(posedge CLK_i)
+  begin
+    if(RST_i)
+    begin
+      SetR_SsiMode    <= 1'b0;
+      SetR_CrcEn      <= 1'b0;
+      SetR_CrcInclCds <= 1'b0;
+      SetR_IdleLvl    <= 1'b1;
+      SetR_PduLen     <=  'd0;
+      SetR_OvrLimit   <=  'd0;
+      SetR_En         <= 1'b0;
+      SetR_Continuous <= 1'b0;
+    end
+    else if(TO_Expire_i || Start_i)
+    begin
+      SetR_SsiMode    <= SET_InterfaceMode_i ;
+      SetR_CrcEn      <= SET_EN_BiSS_CRC_i   ;
+      SetR_CrcInclCds <= SET_CRC_InclCDS_i   ;
+      SetR_IdleLvl    <= SET_Lvl_SL_Idle_i   ;
+      SetR_PduLen     <= (SET_PDUBits_i > WIDTH_PDUBIT'(MAX_PDUBIT))?
+                         WIDTH_PDUBIT'(MAX_PDUBIT) : SET_PDUBits_i; // clamped
+      SetR_OvrLimit   <= SET_Limit_HalfMA_i  ;
+      SetR_En         <= SET_FSM_Enable_i    ;
+      SetR_Continuous <= SET_FSM_Continuous_i;
+    end
+  end
+
+  //--------------------------------------------------------------------
+  // Precomputed frame geometry and response gate. Free-running registers:
+  // every input is a register (or a quasi-static pin), so these paths are
+  // shallow and the results settle a full MA period before any launch
+  // edge consumes them.
+  //--------------------------------------------------------------------
+
+  logic [WIDTH_DATALEN-1:0] PduTotalLen_q; // PDU(+CRC) bits launched from FrameSR in this frame
+  logic                     CrcActive_q  ; // CRC appended in this frame
+  logic                     RspGo_q      ; // This exchange gets an answer
+  logic                     IdleOut_q    ; // SL value for the next launch edge while idle
+
+  always_ff @(posedge CLK_i)
+  begin
+    if(RST_i)
+    begin
+      PduTotalLen_q <= 'd0;
+      CrcActive_q   <= 1'b0;
+      RspGo_q       <= 1'b0;
+      IdleOut_q     <= 1'b1;
+    end
+    else
+    begin
+      RspGo_q       <= SetR_En && (SetR_Continuous || StartPending_i || CDM_Busy_i);
+      IdleOut_q     <= (StartArmed_i && RspGo_q)?
+                       (SetR_SsiMode? Send_PDUBits_i[MAX_PDUBIT-1] : 1'b0) : SetR_IdleLvl;
+      CrcActive_q   <= !SetR_SsiMode && EN_PDUCH_i && SetR_CrcEn && (SetR_PduLen != 'd0);
+      PduTotalLen_q <= SetR_SsiMode? WIDTH_DATALEN'(SetR_PduLen)
+                       : (EN_PDUCH_i? WIDTH_DATALEN'(SetR_PduLen)
+                                    + WIDTH_DATALEN'(CrcActive_q? VAL_CRCBIT : 0) : 'd0);
+    end
+  end
+
+  //--------------------------------------------------------------------
+  // Frame sequencing state
+  //--------------------------------------------------------------------
+
+  logic [4:0]                Phase_q   ; // One-hot frame phase
+  logic [1:0]                HdrSR     ; // Header bits, [1] = current edge's bit (STR, then CDS)
+  logic [1:0]                HdrRemain ; // Header edges remaining incl. the current one
+  logic [SR_W-1:0]           FrameSR   ; // Remaining PDU+CRC bits, MSB = next bit on the wire
+  logic [WIDTH_DATALEN-1:0]  DataLeft  ; // FrameSR bits remaining incl. the current edge
+  logic [WIDTH_DATALEN-1:0]  PduRemain ; // PDU bits remaining (CRC beat window / patch trigger)
+  logic [WIDTH_LIMHALFM-1:0] OvrRemain ; // Extra clocked bit slots before the over-clock error
+  logic                      OvrLimOn_q; // Over-clock watchdog armed (limit != 0)
+  logic                      OvrErrDone; // Over-clock error already raised in this frame
+  logic                      Edge2     ; // >= 2 launch edges consumed in this frame
+  logic                      LatchDue  ; // Next launch edge is the BiSS PDU sample edge (CDS edge)
+  logic                      PatchPend ; // CRC ready, patch the frame tail on the next CLK
+
+  //--------------------------------------------------------------------
+  // Launch-edge strobes: single AND of the (1-LUT) edge strobe with
+  // pre-decoded register flags. No arithmetic, no wide compares.
+  //--------------------------------------------------------------------
+
+  logic StartEdge  ; // This launch edge starts a frame
+  logic LatchStrobe; // This launch edge captures the PDU
+  logic ShiftEn    ; // This launch edge shifts FrameSR
+  logic PatchSet   ; // This launch edge launched the last PDU beat
+  logic CrcPduBeat ; // Serial CRC beat with the PDU bit being launched
+  logic CrcCdsBeat ; // Serial CRC beat with the CDS bit (CDS+PDU engine only)
+  logic SL_Next    ; // Bit to launch at this edge
+
+  assign StartEdge   = MA_LaunchEdge_i && StartArmed_i && RspGo_q;
+  // BiSS: the latch edge is pre-decoded one edge ahead (LatchDue, set at the
+  // STR edge). SSI: the latch edge IS the frame start edge, decided from
+  // registered terms only (works even when the mode was latched by Start_i
+  // after the last timeout, with no intervening timeout to pre-arm a flag).
+  assign LatchStrobe = MA_LaunchEdge_i
+                       && ((LatchDue && Phase_q[PH_IX_HDR])
+                           || (StartArmed_i && RspGo_q && SetR_SsiMode));
+  assign ShiftEn     = MA_LaunchEdge_i && Phase_q[PH_IX_DATA] && (DataLeft != 'd0);
+  assign PatchSet    = MA_LaunchEdge_i && Phase_q[PH_IX_DATA]
+                       && (PduRemain == 'd1) && CrcActive_q;
+  assign CrcPduBeat  = ShiftEn && (PduRemain != 'd0) && CrcActive_q;
+  assign CrcCdsBeat  = LatchStrobe && CrcActive_q;
+
+  // SL output mux: registers and constants only (SSI live MSB enters through
+  // the registered IdleOut_q pre-decode)
   always_comb
   begin
-    if(SET_InterfaceMode_i)
-      FrameLen = WIDTH_FRAMEBIT'(SET_PDUBits_i); // SSI: raw data bits
+    if(Phase_q[PH_IX_DATA] && (DataLeft != 'd0))
+      SL_Next = FrameSR[SR_W-1];   // PDU + CRC bit stream
+    else if(Phase_q[PH_IX_HDR])
+      SL_Next = HdrSR[1];          // STR / CDS
+    else if(Phase_q[PH_IX_IDLE])
+      SL_Next = IdleOut_q;         // Idle level, or ACK / live PDU MSB at LAT
     else
-      FrameLen = WIDTH_FRAMEBIT'(3 + (EN_PDUCH_i? SET_PDUBits_i : 'd0) 
-                                   + ((EN_PDUCH_i && (SET_PDUBits_i != 'd0) 
-                                       && SET_EN_BiSS_CRC_i)? VAL_CRCBIT : 'd0));
+      SL_Next = 1'b0;              // STOP at STP and timeout fill
   end
-  
-  // PDU sample edge index (BiSS: CDS launch edge = LAT + 2T = protocol
-  // minimum processing time; SSI: frame start edge)
-  logic [WIDTH_FRAMEBIT-1:0] LatchIdx;
-  always_comb
-    LatchIdx = (SET_InterfaceMode_i)? WIDTH_FRAMEBIT'(0) : WIDTH_FRAMEBIT'(2);
-  
-  // Frame completion index: BiSS ends with the STOP bit launched at STP
-  // (index FrameLen); SSI has no stop bit, the frame ends with the last
-  // data bit (index FrameLen-1), the monoflop timeout closes the frame.
-  logic [WIDTH_FRAMEBIT-1:0] DoneIdx;
-  always_comb
-    DoneIdx = (SET_InterfaceMode_i && (FrameLen != 'd0))? (FrameLen - 1'd1) : FrameLen;
-  
+
   //--------------------------------------------------------------------
-  // Frame sequencing
+  // CRC engines (serial 1-bit beats, MSB first)
   //--------------------------------------------------------------------
-  
-  typedef enum logic[1:0] {ST_IDLE, ST_ACTIVE, ST_FILL} State_t;
-  
-  State_t              State     ; // 
-  logic [SR_W-1:0]     FrameSR   ; // Remaining PDU+CRC bits, MSB = next bit on the wire
-  logic [WIDTH_FRAMEBIT-1:0] BitIdx    ; // Index of the bit launched at the NEXT launch edge
-  logic [WIDTH_FRAMEBIT-1:0] EffIdx    ; // Effective bit index (0 while armed in ST_IDLE)
-  logic [WIDTH_LIMHALFM-1:0] OverCnt  ; // Extra clocked bit slots after STP
-  logic                OvrErrDone; // 
-  logic                Rsp_Go    ; // This frame gets an answer
-  logic                NextBit   ; // Bit to launch at the current launch edge
-  logic                LatchStrobe; // Launch edge that captures the PDU
-  logic                PatchPend  ; // CRC ready, patch the frame tail on the next CLK
+
   logic [VAL_CRCBIT-1:0] CRC_PDU    ; // CRC over PDU only
   logic [VAL_CRCBIT-1:0] CRC_CDS    ; // CRC over CDS + PDU
   logic [VAL_CRCBIT-1:0] CRC_Sel    ; // Selected raw CRC
   logic [VAL_CRCBIT-1:0] CRC_Wire   ; // CRC as transmitted on the wire
-  logic                CRC_Clear  ; // Per-frame reseed of the engines
-  
-  assign Rsp_Go = SET_FSM_Enable_i && (SET_FSM_Continuous_i || StartPending_i || CDM_Busy_i);
-  
-  always_comb
-    EffIdx = (State == ST_ACTIVE)? BitIdx : 'd0;
-  
-  // Next bit to launch
-  always_comb
-  begin
-    if(EffIdx >= FrameLen)
-      NextBit = 1'b0;                                   // STOP / timeout fill
-    else if(SET_InterfaceMode_i)
-      NextBit = (EffIdx == 'd0)? Send_PDUBits_i[MAX_PDUBIT-1] // SSI: live MSB at the frame start edge
-                                : FrameSR[SR_W-1];     // SSI: shifted PDU
-    else
-      case(EffIdx)
-        'd0    : NextBit = 1'b0;                       // ACK
-        'd1    : NextBit = 1'b1;                       // STR
-        'd2    : NextBit = CDS_Bit_i;                  // CDS
-        default: NextBit = FrameSR[SR_W-1];            // PDU + CRC
-      endcase
-  end
-  
-  //--------------------------------------------------------------------
-  // Frame shift register control: loaded at the PDU sample edge (fixed
-  // shift, PDU MSB lands on the register MSB). The CRC engines are fed
-  // serially: one 1-bit beat per launch edge while the PDU bits shift
-  // out, so the covered bit count always equals the configured PDU width
-  // (the CRC never sees the zero padding below a narrow PDU). The result
-  // patches the CRC tail of FrameSR one CLK after the last PDU bit,
-  // still a full MA period before those bits reach the launch edge.
-  //--------------------------------------------------------------------
-  
-  logic PduRegion ; // Current launch edge shifts out a PDU bit
-  logic CrcActive ; // CRC field transmitted in this frame
-  logic CrcPduBeat; // Serial beat with the PDU bit being launched
-  logic CrcCdsBeat; // Serial beat with the CDS bit (CDS+PDU engine only)
-  logic LastPduBit; // Launch edge of the last PDU bit
-  
-  assign LatchStrobe = MA_LaunchEdge_i && ((State == ST_ACTIVE) || (FR_Start_i && Rsp_Go)) 
-                       && (EffIdx == LatchIdx);
-  assign CrcActive   = !SET_InterfaceMode_i && EN_PDUCH_i && SET_EN_BiSS_CRC_i 
-                       && (SET_PDUBits_i != 'd0);
-  assign PduRegion   = (EffIdx >= (LatchIdx + 1'd1)) 
-                       && (EffIdx < (LatchIdx + 1'd1 + SET_PDUBits_i));
-  assign CrcPduBeat  = MA_LaunchEdge_i && ((State == ST_ACTIVE) || (FR_Start_i && Rsp_Go)) 
-                       && PduRegion && CrcActive;
-  assign CrcCdsBeat  = LatchStrobe && CrcActive; // CDS bit, one beat ahead of the PDU
-  assign LastPduBit  = CrcPduBeat && (EffIdx == (LatchIdx + SET_PDUBits_i));
-  
-  //--------------------------------------------------------------------
-  // CRC engines (serial 1-bit beats, MSB first)
-  //--------------------------------------------------------------------
-  
-  assign CRC_Sel   = SET_CRC_InclCDS_i? CRC_CDS : CRC_PDU;
-  assign CRC_Wire  = CRC_TX_INVERT? ~CRC_Sel : CRC_Sel;
+  logic                  CRC_Clear  ; // Per-frame reseed of the engines
+
+  assign CRC_Sel   = SetR_CrcInclCds? CRC_CDS : CRC_PDU;
+  assign CRC_Wire  = (CRC_TX_INVERT)? ~CRC_Sel : CRC_Sel;
   // Reseed at every frame start so that an aborted frame (timeout mid-
   // frame) can never leave a partial fold in the engines
   assign CRC_Clear = RST_i || PatchPend || FR_Rsp_o;
-  
+
   prim_CRC_Calculator
   #(
     .CRC_WIDTH   (VAL_CRCBIT       ), // CRC Width
@@ -215,7 +287,7 @@ module prim_BiSS_SSI_TX_Ser
     .Data_i     (FrameSR[SR_W-1]  ), // Data beat: the PDU bit being launched
     .CRC_o      (CRC_PDU          )  // Running/Final CRC
   );
-  
+
   prim_CRC_Calculator
   #(
     .CRC_WIDTH   (VAL_CRCBIT       ), // CRC Width
@@ -232,24 +304,28 @@ module prim_BiSS_SSI_TX_Ser
     .Data_i     (CrcCdsBeat? CDS_Bit_i : FrameSR[SR_W-1]), // CDS bit, then the PDU bits
     .CRC_o      (CRC_CDS                   )  // Running/Final CRC
   );
-  
+
   //--------------------------------------------------------------------
   // SL output register and frame FSM
   //--------------------------------------------------------------------
-  
-  always_ff @(posedge CLK_i) 
+
+  always_ff @(posedge CLK_i)
   begin
-    if(RST_i) 
+    if(RST_i)
     begin
-      State        <= ST_IDLE;
-      BitIdx       <= 'd0;
-      OverCnt      <= 'd0;
-      OvrErrDone   <= 1'b0;
-      PatchPend    <= 1'b0;
-      FrameSR      <= 'd0;
-      SS_SL        <= 1'b1; // Protocol idle level
-      FR_Rsp_o     <= 1'b0;
-      FR_End_o     <= 1'b0;
+      Phase_q    <= PH_IDLE;
+      HdrSR      <= 2'd0;
+      HdrRemain  <= 2'd0;
+      DataLeft   <= 'd0;
+      PduRemain  <= 'd0;
+      OvrRemain  <= 'd0;
+      OvrLimOn_q <= 1'b0;
+      OvrErrDone <= 1'b0;
+      Edge2      <= 1'b0;
+      LatchDue   <= 1'b0;
+      SS_SL      <= 1'b1; // Protocol idle level
+      FR_Rsp_o   <= 1'b0;
+      FR_End_o   <= 1'b0;
       Send_Latched_o <= 1'b0;
       Err_WdExp_o  <= 1'b0;
       Err_Overrun_o <= 1'b0;
@@ -261,113 +337,169 @@ module prim_BiSS_SSI_TX_Ser
       Send_Latched_o <= 1'b0;
       Err_WdExp_o   <= 1'b0;
       Err_Overrun_o <= 1'b0;
-      
-      //--------------------------------------------------------------
-      // Frame shift register: load / CRC patch / shift
-      //--------------------------------------------------------------
+
+      // PDU sample pulse (frame word load happens in the datapath block)
       if(LatchStrobe)
-      begin
-        // PDU MSB -> register MSB. In SSI mode the sample edge IS the first
-        // data edge (its bit leaves through the live-MSB mux), so the
-        // register is pre-shifted by one: its MSB must be the second bit.
-        FrameSR      <= {Send_PDUBits_i, {VAL_CRCBIT{1'b0}}} 
-                        << ((SET_InterfaceMode_i)? 1'd1 : 1'd0);
         Send_Latched_o <= 1'b1;
-      end
-      else if(PatchPend)
-      begin
-        FrameSR[SR_W-1 -: VAL_CRCBIT] <= CRC_Wire;
-        PatchPend   <= 1'b0;
-      end
-      else if(MA_LaunchEdge_i && (State == ST_ACTIVE) && (EffIdx >= (LatchIdx + 1'd1)) 
-              && (EffIdx < FrameLen))
-        FrameSR <= FrameSR << 1;
-      
-      if(LastPduBit)
-        PatchPend <= 1'b1;
-      
+
+      // Over-clock watchdog limit flag (limit registered at the snapshot)
+      OvrLimOn_q <= (SetR_OvrLimit != 'd0);
+
       //--------------------------------------------------------------
-      // FSM
+      // Slave timeout: frame boundary. SL returns to the idle level
+      // (rising edge indicates the expired timeout to the master).
+      // A frame that is still incomplete means MA stalled -> frame
+      // watchdog error. Exception: a "frame" that never saw a second
+      // launch edge is the phantom start a master creates when it
+      // releases MA to idle right after a CDM='1' timeout instead of
+      // holding it until the next frame (see "BiSS C Protocol
+      // Description", Hold-CDM); it is discarded silently.
       //--------------------------------------------------------------
       if(TO_Expire_i)
       begin
-        // Timeout: back to Idle; SL returns to the idle level (rising edge
-        // indicates the expired timeout to the master). A frame that is
-        // still incomplete means MA stalled -> frame watchdog error.
-        // Exception: a "frame" that never saw a second launch edge is the
-        // phantom start a master creates when it releases MA to idle right
-        // after a CDM='1' timeout instead of holding it until the next
-        // frame (see "BiSS C Protocol Description", Hold-CDM); it is
-        // discarded silently.
-        SS_SL  <= SET_Lvl_SL_Idle_i;
-        State  <= ST_IDLE;
-        if((State == ST_ACTIVE) && (BitIdx > 'd1))
+        SS_SL    <= SetR_IdleLvl;
+        Phase_q  <= PH_IDLE;
+        LatchDue <= 1'b0;
+
+        if(!Phase_q[PH_IX_IDLE] && !Phase_q[PH_IX_FILL] && Edge2)
         begin
           FR_End_o   <= 1'b1;
           Err_WdExp_o <= 1'b1;
         end
       end
-      else
+      //--------------------------------------------------------------
+      // Launch-edge sequencing
+      //--------------------------------------------------------------
+      else if(MA_LaunchEdge_i)
       begin
-        case(State)
-          //-----------------------------------------------
-          ST_IDLE:
+        // SL output: shallow mux of registered bit sources only
+        SS_SL <= SL_Next;
+
+        // Pre-decode the PDU sample edge for the NEXT launch edge
+        LatchDue <= Phase_q[PH_IX_HDR] && (HdrRemain == 2'd2);
+
+        if(StartEdge && Phase_q[PH_IX_IDLE])
+        begin
+          // LAT: first launch edge of a frame
+          Edge2      <= 1'b0;
+          OvrErrDone <= 1'b0;
+          OvrRemain  <= SetR_OvrLimit;
+          FR_Rsp_o   <= 1'b1;
+          if(SetR_SsiMode)
           begin
-            if(FR_Start_i && Rsp_Go)
-            begin
-              SS_SL    <= NextBit;  // ACK (BiSS) / PDU MSB (SSI)
-              State    <= ST_ACTIVE;
-              BitIdx   <= 'd1;
-              OverCnt  <= 'd0;
-              OvrErrDone <= 1'b0;
-              FR_Rsp_o <= 1'b1;
-            end
-            else
-              SS_SL  <= SET_Lvl_SL_Idle_i;
+            // SSI: this edge launches the live MSB (through IdleOut_q),
+            // the remaining bits follow from FrameSR
+            Phase_q   <= PH_DATA;
+            DataLeft  <= (PduTotalLen_q > 1'd1)? (PduTotalLen_q - 1'd1) : 'd0;
+            PduRemain <= SetR_PduLen;
           end
-          //-----------------------------------------------
-          ST_ACTIVE:
+          else
           begin
-            if(MA_LaunchEdge_i)
+            // BiSS: ACK ('0') now, STR and CDS from the header shift
+            // register at the next two launch edges
+            Phase_q   <= PH_HDR;
+            HdrSR     <= {1'b1, CDS_Bit_i};
+            HdrRemain <= 2'd2;
+          end
+        end
+        else
+        begin
+          if(Phase_q[PH_IX_HDR])
+          begin
+            // STR edge, then CDS edge
+            HdrSR <= {HdrSR[0], 1'b0};
+            if(HdrRemain != 2'd0)
+              HdrRemain <= HdrRemain - 2'd1;
+            if(HdrRemain == 2'd1)
             begin
-              SS_SL  <= NextBit;
-              BitIdx <= BitIdx + 1'd1;
-              if(EffIdx == DoneIdx)
+              // CDS edge: data phase begins (STOP directly on a short frame)
+              Phase_q   <= (PduTotalLen_q != 'd0)? PH_DATA : PH_STOP;
+              DataLeft  <= PduTotalLen_q;
+              PduRemain <= SetR_PduLen;
+            end
+          end
+          else if(Phase_q[PH_IX_DATA])
+          begin
+            if(DataLeft != 'd0)
+            begin
+              DataLeft <= DataLeft - 1'd1;
+              if(PduRemain != 'd0)
+                PduRemain <= PduRemain - 1'd1;
+              if(DataLeft == 1'd1)
               begin
-                // Last bit launched (STOP at STP for BiSS, last data bit
-                // for SSI); further clocks are answered '0'
-                State    <= ST_FILL;
-                FR_End_o <= 1'b1;
+                // Last FrameSR bit launched at this edge
+                if(SetR_SsiMode)
+                begin
+                  Phase_q  <= PH_FILL; // SSI: no stop bit
+                  FR_End_o <= 1'b1;
+                end
+                else
+                  Phase_q  <= PH_STOP; // BiSS: STOP at STP comes next
               end
             end
+            // DataLeft == 0 (degenerate 0/1-bit SSI frame): stay in DATA,
+            // answer '0'; the watchdog closes the frame like the reference
           end
-          //-----------------------------------------------
-          ST_FILL:
+          else if(Phase_q[PH_IX_STOP])
           begin
-            if(MA_LaunchEdge_i)
+            // STOP bit launched at STP
+            Phase_q  <= PH_FILL;
+            FR_End_o <= 1'b1;
+          end
+          else if(Phase_q[PH_IX_FILL])
+          begin
+            // Over-clock watchdog: one down-counter, terminal detect only
+            if(!OvrErrDone)
             begin
-              SS_SL <= 1'b0; // Timeout bits
-              
-              // Over-clock watchdog: each further launch edge is one extra
-              // clocked bit slot beyond the frame
-              if(!OvrErrDone && (SET_Limit_HalfMA_i != 'd0) 
-                 && (OverCnt >= SET_Limit_HalfMA_i))
+              if(OvrRemain != 'd0)
+                OvrRemain <= OvrRemain - 1'd1;
+              else if(OvrLimOn_q)
               begin
                 Err_Overrun_o <= 1'b1;
                 OvrErrDone    <= 1'b1;
               end
-              OverCnt <= OverCnt + 1'd1;
             end
           end
-          //-----------------------------------------------
-          default:
-          begin
-            State <= ST_IDLE;
-            SS_SL <= SET_Lvl_SL_Idle_i;
-          end
-        endcase
+
+          // Second launch edge of the frame seen (phantom-start filter)
+          if(!Phase_q[PH_IX_IDLE])
+            Edge2 <= 1'b1;
+        end
       end
     end
   end
-  
+
+  //--------------------------------------------------------------------
+  // Frame shift register: loaded at the PDU sample edge (fixed shift, PDU
+  // MSB lands on the register MSB; SSI pre-shifts by one because the
+  // sample edge IS the first data edge). The CRC patch replaces the tail
+  // one CLK after the last PDU beat, still a full MA period before those
+  // bits reach the launch edge.
+  //--------------------------------------------------------------------
+
+  always_ff @(posedge CLK_i)
+  begin
+    if(RST_i)
+    begin
+      FrameSR   <= 'd0;
+      PatchPend <= 1'b0;
+    end
+    else
+    begin
+      if(LatchStrobe)
+        FrameSR <= {Send_PDUBits_i, {VAL_CRCBIT{1'b0}}}
+                   << ((SetR_SsiMode)? 1'd1 : 1'd0);
+      else if(PatchPend)
+      begin
+        FrameSR[SR_W-1 -: VAL_CRCBIT] <= CRC_Wire;
+        PatchPend <= 1'b0;
+      end
+      else if(ShiftEn)
+        FrameSR <= FrameSR << 1;
+
+      if(PatchSet)
+        PatchPend <= 1'b1;
+    end
+  end
+
 endmodule

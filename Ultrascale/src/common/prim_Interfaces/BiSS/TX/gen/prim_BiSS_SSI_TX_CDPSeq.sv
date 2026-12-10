@@ -40,10 +40,17 @@
 //                of CMD='00' (process data channels on/off) and CMD='01'
 //                (control communication off/on) are applied internally; all
 //              commands are additionally passed to the register backend.
+//              FMAX notes (GOWIN, LUT4-based): the per-frame tick gate
+//              (timeout AND BiSS mode) is pre-registered (CdmTick_q) so it
+//              adds no logic depth to the sequencer enables, and the
+//              settings used here (interface mode, slave ID) are latched
+//              locally at the frame boundary like in the other blocks.
 // 
 // Dependencies: prim_CRC_Calculator
 // 
 // Revision:
+// Revision 0.02 - GOWIN FMAX refactor: registered CDM tick gate, settings
+//                 latching moved into this module.
 // Revision 0.01 - File Created
 // Additional Comments:
 // 
@@ -58,7 +65,8 @@ module prim_BiSS_SSI_TX_CDPSeq
   (
     input  logic                  RST_i              , // 
     input  logic                  CLK_i              , // 
-    // Settings
+    // Settings (latched internally at the frame boundary)
+    input  logic                  Start_i            , // Snapshot strobe (single-exchange arm)
     input  logic                  SET_InterfaceMode_i, // '1' - SSI, '0' - BiSS (SSI has no control communication)
     input  logic [           3:0] SET_SlaveID_i      , // Own BiSS Slave ID (point-to-point: 0)
     // CDM bit ingest (one bit per BiSS frame)
@@ -85,6 +93,40 @@ module prim_BiSS_SSI_TX_CDPSeq
   );
   
   localparam int WID = WIDTH_CDDATA; // Shorthand
+
+  //--------------------------------------------------------------------
+  // Settings snapshot (frame boundary) and the pre-registered control
+  // cycle tick: one CDM bit is ingested per BiSS frame timeout, and the
+  // "timeout AND BiSS mode" gate is registered so it costs no logic depth
+  // in the sequencer enables. CdmTick_q trails TO_Expire_i by one CLK,
+  // which is invisible on the per-frame cadence.
+  //--------------------------------------------------------------------
+
+  logic        SetR_SSI_q   ; // Interface mode snapshot
+  logic [ 3:0] SetR_SlaveID ; // Slave ID snapshot
+  logic        CdmTick_q    ; // Registered: this CLK ingests a CDM bit
+
+  always_ff @(posedge CLK_i)
+  begin
+    if(RST_i)
+    begin
+      SetR_SSI_q    <= 1'b0;
+      SetR_SlaveID  <= 4'd0;
+    end
+    else if(TO_Expire_i || Start_i)
+    begin
+      SetR_SSI_q    <= SET_InterfaceMode_i;
+      SetR_SlaveID  <= SET_SlaveID_i      ;
+    end
+  end
+
+  always_ff @(posedge CLK_i)
+  begin
+    if(RST_i)
+      CdmTick_q <= 1'b0;
+    else
+      CdmTick_q <= TO_Expire_i && !SetR_SSI_q;
+  end
   
   //--------------------------------------------------------------------
   // Sequencer states
@@ -149,13 +191,13 @@ module prim_BiSS_SSI_TX_CDPSeq
   logic       HdrClr  ; // Header engine reseed
   logic       DataClr ; // Data engine reseed
   
-  assign HdrBeat  = TO_Expire_i && (State == ST_HDR) && (Cnt >= 5'd1) && (Cnt <= 5'd11);
-  assign DataBeat = TO_Expire_i && ((State == ST_SWAIT) && Advance && R_q) 
-                    || (TO_Expire_i && (State == ST_WDATA) && (Cnt == 5'd26));
-  assign HdrClr   = RST_i || (TO_Expire_i && SIngest);
-  assign DataClr  = RST_i || (TO_Expire_i && SIngest) 
-                    || (TO_Expire_i && (State == ST_WDATA) && (Cnt == 5'd31))
-                    || (TO_Expire_i && (State == ST_RDATA) && (RspIdx == 4'd12));
+  assign HdrBeat  = CdmTick_q && (State == ST_HDR) && (Cnt >= 5'd1) && (Cnt <= 5'd11);
+  assign DataBeat = CdmTick_q && ((State == ST_SWAIT) && Advance && R_q) 
+                    || (CdmTick_q && (State == ST_WDATA) && (Cnt == 5'd26));
+  assign HdrClr   = RST_i || (CdmTick_q && SIngest);
+  assign DataClr  = RST_i || (CdmTick_q && SIngest) 
+                    || (CdmTick_q && (State == ST_WDATA) && (Cnt == 5'd31))
+                    || (CdmTick_q && (State == ST_RDATA) && (RspIdx == 4'd12));
   
   prim_CRC_Calculator
   #(
@@ -226,7 +268,7 @@ module prim_BiSS_SSI_TX_CDPSeq
   begin
     NextCDS = 1'b0;
     
-    if(CtrlCommEn && !SET_InterfaceMode_i)
+    if(CtrlCommEn)
     begin
       case(State)
         //-----------------------------------------------
@@ -234,7 +276,7 @@ module prim_BiSS_SSI_TX_CDPSeq
         begin
           // Transaction start: IDL0 (lock bit for Slave ID 0)
           if(SIngest)
-            NextCDS = (SET_SlaveID_i == 4'd0);
+            NextCDS = (SetR_SlaveID == 4'd0);
         end
         //-----------------------------------------------
         ST_HDR:
@@ -331,7 +373,7 @@ module prim_BiSS_SSI_TX_CDPSeq
       COMM_Reply_o <= 1'b0;
       Err_CDM_o   <= 1'b0;
       
-      if(TO_Expire_i && !SET_InterfaceMode_i)
+      if(CdmTick_q)
       begin
         // CDS response for the next frame
         CDS_Bit_o <= NextCDS;
@@ -358,7 +400,7 @@ module prim_BiSS_SSI_TX_CDPSeq
               begin
                 State      <= ST_HDR;
                 Cnt        <= 5'd1;
-                SlaveID_q  <= SET_SlaveID_i;
+                SlaveID_q  <= SetR_SlaveID;
                 FirstByte  <= 1'b1;
               end
             end
