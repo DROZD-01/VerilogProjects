@@ -20,7 +20,7 @@
 //////////////////////////////////////////////////////////////////////////////////
 
 
-module prim_BiSS_SSI_DeserRX
+module prim_BiSS_SSI_RX_Deser
   #(
     parameter  int MAX_PDUBIT     = 32  , // Widest process-data payload [bits]
     parameter  int VAL_CRCBIT     = 6   , // BiSS-C CRC width [bits]
@@ -73,19 +73,6 @@ module prim_BiSS_SSI_DeserRX
     RX_DONE       = 3'd6   // results latched; wait for frame_active to drop
   } rx_state_e;
   
-  // n-bit all-ones masks, n <= field width (n == width saturates)
-  function automatic logic [MAX_PDUBIT-1:0] pdu_mask_f(logic [WIDTH_PDUBIT-1:0] n);
-    logic [MAX_PDUBIT-1:0] one;
-    one = {{(MAX_PDUBIT-1){1'b0}}, 1'b1};
-    return (one << n) - 1'b1;
-  endfunction
-
-  function automatic logic [MAX_PDUBIT-1:0] cds_mask_f(logic n);
-    logic [MAX_PDUBIT-1:0] one;
-    one = {{(MAX_PDUBIT-1){1'b0}}, 1'b1};
-    return (one << n) - 1'b1;
-  endfunction
-  
   (* syn_encoding = "onehot" *) rx_state_e Main_SM          ; // 
   logic [  MAX_FRAMEBIT-1:0] RX_ShiftReg      ; // left-shift receive barrel, MSB first
   logic [WIDTH_FRAMEBIT-1:0] RX_Bit_Count     ; // bits shifted so far this frame
@@ -105,7 +92,20 @@ module prim_BiSS_SSI_DeserRX
   logic [WIDTH_FRAMEBIT-1:0] RX_CRC_CntEnd    ; // 
   logic                      RX_CRC_Mode      ; // 
   logic [WIDTH_FRAMEBIT-1:0] RX_IndexCDS      ; // 
+  logic [    MAX_PDUBIT-1:0] RX_PDU_Mask_c    ; // 
   logic [    MAX_PDUBIT-1:0] RX_PDU_Mask      ; // 
+  
+  // n-bit all-ones masks, n <= field width (n == width saturates)
+  prim_BitMask_Conv
+  #(
+    .OUT_W (MAX_PDUBIT  ), // bitmask output width
+    .BIN_W (WIDTH_PDUBIT)  // binary input width (derived, normally leave default)
+  )
+  PDU_Mask
+  (
+    .Binary_i  (SET_PDUBits_i), // normal (binary-encoded) input, valid range 0 .. OUT_W-1
+    .BitMask_o (RX_PDU_Mask_c)  // bitmask output
+  );
   
   always_ff @(posedge CLK_i) 
   begin
@@ -116,6 +116,7 @@ module prim_BiSS_SSI_DeserRX
       RX_CRC_CntEnd    <=  'd0;
       RX_CRC_Mode      <= 1'b0;
       RX_IndexCDS      <=  'd0;
+      RX_PDU_Mask      <=  'd0;
     end
     else if((Main_SM == RX_IDLE) && FR_Launch_i) 
     begin
@@ -124,7 +125,7 @@ module prim_BiSS_SSI_DeserRX
       RX_CRC_CntEnd    <= (SET_CRC_InclCDS_i)? 'd1 : 'd2;
       RX_CRC_Mode      <= ~SET_InterfaceMode_i && SET_EN_BiSS_CRC_i;
       RX_IndexCDS      <= WIDTH_FRAMEBIT'(((~SET_InterfaceMode_i && SET_EN_BiSS_CRC_i)? WIDTH_FRAMEBIT'(VAL_CRCBIT) : 'd0) + SET_PDUBits_i);
-      RX_PDU_Mask      <= pdu_mask_f(SET_PDUBits_i);
+      RX_PDU_Mask      <= RX_PDU_Mask_c;
     end
   end
   
@@ -204,19 +205,39 @@ module prim_BiSS_SSI_DeserRX
         begin
           if(FR_Launch_i)
           begin
-            RX_ShiftReg       <=  'd0;
             RX_Bit_Count      <=  'd0;
             RX_Padding_Count  <=  'd0;
             RX_MSB_Detected   <= 1'b0;
             RX_PrevBit        <= 1'b0;
             RX_Done           <= 1'b0;
+            
             // Manual BiSS mode has no ACK anchoring: skip the fixed
             // frame-sync preamble (activation bit + ACK) before the START
             // search, so the deserializer cannot mis-lock on it. Auto mode
             // skips it implicitly: RX_WAIT_MEAS ends at the ACK, after the
             // preamble bit has passed.
-            RX_Skip_Count <= (~SET_InterfaceMode_i && !SET_EN_AutoLD_i)? 2'd2 : 2'd0;
-            Main_SM       <= (~SET_InterfaceMode_i &&  SET_EN_AutoLD_i)? RX_WAIT_MEAS : RX_SEARCH;
+            case({SET_InterfaceMode_i, SET_EN_AutoLD_i})
+              2'b00: // BiSS-C, manual line delay
+              begin
+                RX_Skip_Count <= 2'd2;
+                Main_SM       <= RX_SEARCH;
+              end
+              2'b01: // BiSS-C, automatic line delay
+              begin
+                RX_Skip_Count <= 2'd0;
+                Main_SM       <= RX_WAIT_MEAS;
+              end
+              2'b10: // SSI, manual line delay
+              begin
+                RX_Skip_Count <= 2'd0;
+                Main_SM       <= RX_SEARCH;
+              end
+              2'b11: // SSI, automatic line delay
+              begin
+                RX_Skip_Count <= 2'd0;
+                Main_SM       <= RX_SEARCH;
+              end
+            endcase
           end
         end
         
@@ -228,7 +249,10 @@ module prim_BiSS_SSI_DeserRX
             Main_SM           <= RX_IDLE;
           end
           else if(Meas_Done_i || Meas_Error_i)
-            Main_SM           <= RX_SEARCH; // old tap kept on meas_err
+          begin
+            Main_SM    <= RX_SEARCH   ; // old tap kept on meas_err
+            RX_PrevBit <= Meas_Error_i; // 
+          end
         end
         
         RX_SEARCH     :
@@ -242,33 +266,35 @@ module prim_BiSS_SSI_DeserRX
           else if(SL_Sample_i)
           begin
             if(RX_Skip_Count != 'd0)
+            begin
               RX_Skip_Count <= RX_Skip_Count - 1'd1; // BiSS manual: skip preamble+ACK
+              RX_PrevBit    <= SL_Synched_i        ; // ...but the ACK gate must see them
+            end
             else if(~SET_InterfaceMode_i)
             begin
-              if(SL_Synched_i) // START bit ('1') locked
+              if(SL_Synched_i && ~RX_PrevBit) // START ('1') locked after the ACK ('0')
               begin
                 Main_SM           <= RX_RUN;
-                RX_ShiftReg       <= {RX_ShiftReg[MAX_FRAMEBIT-2:0], SL_Synched_i};
                 RX_Bit_Count      <=  'd1;
               end
-              // '0': keep hunting (ACK low phase / sensor processing delay)
+              else
+                RX_PrevBit        <= SL_Synched_i; // ACK low phase / keep hunting
             end
             else
             begin
               // SSI: no START bit, the first sampled bit is bit 0
-              RX_ShiftReg       <= {RX_ShiftReg[MAX_FRAMEBIT-2:0], SL_Synched_i};
               RX_Bit_Count      <=  'd1;
               RX_PrevBit        <= SL_Synched_i;
               if(SET_SSI_LenMode_i)
               begin
                 if(SL_Synched_i)
-                  RX_MSB_Detected   <= 1'b0;
+                  RX_MSB_Detected   <= 1'b1;
                 else
                   RX_Padding_Count  <=  'd1;
               end
               
               // single-bit frames jump directly to the marker check
-              Main_SM <= (~SET_SSI_LenMode_i && (SET_FrameBits_i == 'd1))? RX_M1 : RX_RUN;
+              Main_SM <= (SET_FrameBits_i == 'd1)? RX_DONE : RX_RUN;
             end
           end
         end
@@ -285,34 +311,33 @@ module prim_BiSS_SSI_DeserRX
           begin
             if(~SET_InterfaceMode_i)
             begin
-              RX_ShiftReg       <= {RX_ShiftReg[MAX_FRAMEBIT-2:0], SL_Synched_i};
               RX_Bit_Count      <= RX_Bit_Count + 1'd1;
               if(RX_Bit_Count == SET_FrameBits_m1) Main_SM <= RX_DONE;
             end
             else if(~SET_SSI_LenMode_i)
             begin
-              RX_ShiftReg       <= {RX_ShiftReg[MAX_FRAMEBIT-2:0], SL_Synched_i};
               RX_Bit_Count      <= RX_Bit_Count + 1'd1;
               RX_PrevBit        <= SL_Synched_i;
-              if(RX_Bit_Count == SET_FrameBits_m1) Main_SM <= RX_M1;
+              if(RX_Bit_Count == SET_FrameBits_m1) Main_SM <= RX_DONE;
             end
             else
             begin
               // ---- SSI AUTO: monoflop marker = '1' followed by '0' ----
-              if((RX_Bit_Count >= 'd1) && RX_PrevBit && !SL_Synched_i)
-                Main_SM           <= RX_DONE; // previous bit was the marker, the current '0' is not shifted
-              else if(RX_Bit_Count >= WIDTH_FRAMEBIT'(MAX_FRAMEBIT))
+              if(RX_Bit_Count >= WIDTH_FRAMEBIT'(MAX_FRAMEBIT))
               begin
                 Err_NoMarker_o    <= 1'b1; // barrel full, no marker found
                 Main_SM           <= RX_DONE;
               end
               else
-              begin
-                RX_ShiftReg       <= {RX_ShiftReg[MAX_FRAMEBIT-2:0], SL_Synched_i};
+              begin // SSI AUTO
                 RX_Bit_Count      <= RX_Bit_Count + 1'd1;
                 RX_PrevBit        <= SL_Synched_i;
                 
-                if(~RX_MSB_Detected)
+                if(RX_Bit_Count == SET_FrameBits_m1) 
+                begin
+                  Main_SM <= RX_DONE;
+                end
+                else if(~RX_MSB_Detected)
                 begin
                   if(SL_Synched_i)
                     RX_MSB_Detected   <= 1'b1;
@@ -369,13 +394,13 @@ module prim_BiSS_SSI_DeserRX
             Recv_Valid_o      <= 1'b1;
             
             if(~SET_InterfaceMode_i)
-            begin
+            begin // BiSS
               Recv_PDUBits_o    <= ((RX_CRC_Mode)? Mux_CRC6 : Mux_CRC0) & RX_PDU_Mask;
               Recv_PDULength_o  <= SET_PDUBits_i;
               Recv_SSIPadding_o <= 'd0;
               Recv_CDSBits_o    <= RX_ShiftReg[RX_IndexCDS];
               
-              if(SET_EN_BiSS_CRC_i && (RX_ShiftReg[VAL_CRCBIT-1:0] == CRC_Out))
+              if(SET_EN_BiSS_CRC_i && (~RX_ShiftReg[VAL_CRCBIT-1:0] != CRC_Out))
                 Err_BadCRC_o <= 1'b1;
             end
             else if(~SET_SSI_LenMode_i)
@@ -389,20 +414,10 @@ module prim_BiSS_SSI_DeserRX
             begin
               // SSI AUTO: drop the marker bit (last shifted '1'), strip the
               // leading pad zeros; everything in between is the payload.
-              if((RX_Bit_Count - RX_Padding_Count - 1'd1) > MAX_PDUBIT)
-              begin
-                Err_NoMarker_o    <= 1'b1;
-                Recv_PDUBits_o    <=  'd0;
-                Recv_PDULength_o  <=  'd0;
-              end
-              else
-              begin
-                Recv_PDUBits_o    <=  RX_ShiftReg[MAX_PDUBIT:1]; 
-                Recv_PDULength_o  <= (RX_Bit_Count - RX_Padding_Count - 1'd1);
-              end
+              Recv_PDUBits_o    <= RX_ShiftReg[MAX_PDUBIT-1:0] & RX_PDU_Mask;
+              Recv_PDULength_o  <= SET_PDUBits_i - RX_Padding_Count;
               Recv_SSIPadding_o <= RX_Padding_Count;
               Recv_CDSBits_o    <= 'd0;
-              
             end
           end
           else if (~FR_Active_i)
@@ -413,4 +428,71 @@ module prim_BiSS_SSI_DeserRX
       endcase
     end
   end
+  
+  typedef struct
+  {
+    logic                    R     ;
+    logic                    CE    ;
+    logic                    L     ;
+    logic                    SLI   ;
+    logic                    SRI   ;
+    logic                    LEFT  ;
+    logic [MAX_FRAMEBIT-1:0] D     ;
+    logic [MAX_FRAMEBIT-1:0] Q     ;
+  } sregi_t;
+  sregi_t RX_SR;
+  
+  always_comb
+  begin
+    case(Main_SM)
+      RX_SEARCH : 
+      begin
+        casex({FR_Active_i, SL_Sample_i, (RX_Skip_Count == 'd0), SET_InterfaceMode_i, SL_Synched_i})
+          5'b11101: RX_SR.CE = 1'b1;
+          5'b1111X: RX_SR.CE = 1'b1;
+          default : RX_SR.CE = 1'b0;
+        endcase
+      end
+      
+      RX_RUN:
+      begin
+        casex({FR_Active_i, SL_Sample_i, SET_InterfaceMode_i})
+          3'b110  : RX_SR.CE = 1'b1;
+          3'b111  : RX_SR.CE = 1'b1;
+          default : RX_SR.CE = 1'b0;
+        endcase
+      end
+      default   : RX_SR.CE = 1'b0;
+    endcase
+    
+    RX_SR.R     = RST_i;
+    RX_SR.L     = FR_Launch_i && (Main_SM == RX_IDLE);
+    RX_SR.SLI   = SL_Synched_i;
+    RX_SR.SRI   = 1'b0;
+    RX_SR.LEFT  = 1'b1;
+    RX_SR.D     = '{default:0};
+    RX_ShiftReg = RX_SR.Q;
+  end
+  
+  prim_SRxRLED
+  #(
+    .DATA_W  (MAX_FRAMEBIT), // Shift register length
+    .RST_POL (1'b0        ), // Default value of shift register
+    .CLK_POL (1'b0        )  // '0' - posedge, '1' - negedge
+  )
+  RX_SReg
+  (
+    .C    (CLK_i            ), // Clock
+    .R    (RX_SR.R          ), // Reset
+    .CE   (RX_SR.CE         ), // Clock Enable
+    .L    (RX_SR.L          ), // Load Enable
+    .SLI  (RX_SR.SLI        ), // Shift-left  IN
+    .SRI  (RX_SR.SRI        ), // Shift-right IN
+    .LEFT (RX_SR.LEFT       ), // Left('1', Qx <- Q0) / Right('0', Qx -> Q0)
+    .D    (RX_SR.D          ), // Parallel Input
+    .Q    (RX_SR.Q          ), // Parallel Output
+    .SLO  (                 ), // Shift-left  OUT
+    .SRO  (                 )  // Shift-right OUT
+  );
+  
 endmodule

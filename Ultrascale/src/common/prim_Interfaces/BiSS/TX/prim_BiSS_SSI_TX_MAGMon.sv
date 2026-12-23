@@ -62,22 +62,24 @@ module prim_BiSS_SSI_TX_MAGMon
     parameter int  WIDTH_LIMTTIMO = 16      // Static timeout width [ovs ticks]
   )
   (
-    input  logic                  RST_i              , //
-    input  logic                  CLK_i              , //
-    input  logic                  SS_MA              , // Master -> Slave clock line
+    input  logic                      RST_i               , //
+    input  logic                      CLK_i               , //
+    input  logic                      SS_MA               , // Master -> Slave clock line
     // Tick source
-    input  logic                  TickPulse_i        , // Oversampling tick strobe
+    input  logic                      TickPulse_i         , // Oversampling tick strobe
     // Live settings (latched internally at the frame boundary)
-    input  logic                  Start_i            , // Snapshot strobe (single-exchange arm)
-    input  logic                  SET_Lvl_LaunchSL_i , // MA level AFTER the edge the TX launches on
-    input  logic                  SET_EN_AdaptTO_i   , // '1' - adaptive timeout (1.5 x TMA), '0' - static
-    input  logic                  SET_EN_HoldCDM_i   , // '1' - master holds MA low through the timeout until the next frame (Hold-CDM)
-    input  logic [WIDTH_LIMTTIMO-1:0] SET_Limit_TickTO_i, // Static timeout [ovs ticks], 0 = infinite (debug)
+    input  logic                      Start_i             , // Snapshot strobe (single-exchange arm)
+    input  logic                      SET_Lvl_LaunchSL_i  , // MA level AFTER the edge the TX launches on
+    input  logic                      SET_InterfaceMode_i , // '1' - SSI, '0' - BiSS
+    input  logic                      SET_EN_AdaptTO_i    , // '1' - adaptive timeout (1.5 x TMA), '0' - static
+    input  logic                      SET_EN_HoldCDM_i    , // '1' - master holds MA low through the timeout until the next frame (Hold-CDM)
+    input  logic [WIDTH_LIMTTIMO-1:0] SET_Limit_TickTO_i  , // Static timeout [ovs ticks], 0 = infinite (debug)
     // Events
-    output logic                  TO_Expire_o        , // Pulse: slave timeout expired
-    output logic                  CDM_Bit_o          , // CDM bit sampled at timeout expiry
-    output logic                  MA_LaunchEdge_o    , // Comb strobe: MA edge the TX launches on
-    output logic                  StartArmed_o         // Reg: the next launch edge starts a frame
+    output logic                      TO_Expire_o         , // Pulse: slave timeout expired
+    output logic                      CDM_Bit_o           , // CDM bit sampled at timeout expiry
+    output logic                      MA_LaunchEdge_o     , // Comb strobe: MA edge the TX launches on
+    output logic                      MA_OtherEdge_o      , // 
+    output logic                      StartArmed_o          // Reg: the next launch edge starts a frame
   );
 
   // MA period counter: nominal one period = OVERSAMPLE ticks, give room for
@@ -89,26 +91,29 @@ module prim_BiSS_SSI_TX_MAGMon
   // Settings snapshot (frame boundary)
   //--------------------------------------------------------------------
 
-  logic                      SetR_Lvl_LaunchSL; //
-  logic                      SetR_EN_AdaptTO  ; //
-  logic                      SetR_EN_HoldCDM  ; //
-  logic [WIDTH_LIMTTIMO-1:0] SetR_Limit_TickTO; //
+  logic                      SetR_Lvl_LaunchSL  ; //
+  logic                      SetR_InterfaceMode ; // 
+  logic                      SetR_EN_AdaptTO    ; //
+  logic                      SetR_EN_HoldCDM    ; //
+  logic [WIDTH_LIMTTIMO-1:0] SetR_Limit_TickTO  ; //
 
   always_ff @(posedge CLK_i)
   begin
     if(RST_i)
     begin
-      SetR_Lvl_LaunchSL <= 1'b1;
-      SetR_EN_AdaptTO   <= 1'b1; // Protocol default: every slave supports it
-      SetR_EN_HoldCDM   <= 1'b0;
-      SetR_Limit_TickTO <=  'd0;
+      SetR_Lvl_LaunchSL   <= 1'b1;
+      SetR_InterfaceMode  <= 1'b0;
+      SetR_EN_AdaptTO     <= 1'b1; // Protocol default: every slave supports it
+      SetR_EN_HoldCDM     <= 1'b0;
+      SetR_Limit_TickTO   <=  'd0;
     end
     else if(TO_Expire_o || Start_i)
     begin
-      SetR_Lvl_LaunchSL <= SET_Lvl_LaunchSL_i;
-      SetR_EN_AdaptTO   <= SET_EN_AdaptTO_i  ;
-      SetR_EN_HoldCDM   <= SET_EN_HoldCDM_i  ;
-      SetR_Limit_TickTO <= SET_Limit_TickTO_i;
+      SetR_Lvl_LaunchSL   <= SET_Lvl_LaunchSL_i ;
+      SetR_InterfaceMode  <= SET_InterfaceMode_i;
+      SetR_EN_AdaptTO     <= SET_EN_AdaptTO_i   ;
+      SetR_EN_HoldCDM     <= SET_EN_HoldCDM_i   ;
+      SetR_Limit_TickTO   <= SET_Limit_TickTO_i ;
     end
   end
 
@@ -140,8 +145,19 @@ module prim_BiSS_SSI_TX_MAGMon
   // ('1' = rising edge, the BiSS-C protocol default; '0' = falling edge,
   // classic SSI). Selected directly from the edge strobes so the decision
   // uses the post-edge level, not the delayed synchronized level.
+  
+  logic [1:0] PosEdge_Count; // rising MA edges seen this frame
   assign MA_LaunchEdge_o = SetR_Lvl_LaunchSL ? MA_Rise : MA_Fall;
-
+  assign MA_OtherEdge_o  = SetR_Lvl_LaunchSL ? MA_Fall : MA_Rise;
+  
+  always_ff @(posedge CLK_i)
+  begin
+    if(RST_i || TO_Expire_o)
+      PosEdge_Count <= 'h0;
+    else if(MA_LaunchEdge_o && Armed)
+      PosEdge_Count <= PosEdge_Count + 1'b1;
+  end
+  
   //--------------------------------------------------------------------
   // CDM-release swallowing: when a master sends CDM='1' it holds MA low
   // through the slave timeout. A Hold-CDM master then keeps MA low until
@@ -156,10 +172,12 @@ module prim_BiSS_SSI_TX_MAGMon
   logic SwallowRise ; // Swallow the next rising edge (CDM release to idle)
   logic SwallowedRise; // This cycle's rising edge is being swallowed
   logic Armed       ; // Re-armed: the next launch edge starts a frame
+  logic StartGate   ; 
   logic FR_Start    ; // Comb strobe: first launch edge after re-arm (LAT)
 
   assign SwallowedRise = MA_Rise && SwallowRise;
-  assign FR_Start      = MA_LaunchEdge_o && Armed && !SwallowRise;
+  assign StartGate     = (SetR_InterfaceMode)? 1'b1 : (PosEdge_Count == 2'd1);
+  assign FR_Start      = MA_LaunchEdge_o && Armed && !SwallowRise && StartGate;
 
   // Pre-registered start gate for the serializer (cuts one AND level off
   // its frame-start path); trails Armed/SwallowRise by one CLK, which is
@@ -170,7 +188,7 @@ module prim_BiSS_SSI_TX_MAGMon
     if(RST_i)
       StartArmed_o <= 1'b1;
     else
-      StartArmed_o <= Armed && !SwallowRise;
+      StartArmed_o <= Armed && !SwallowRise && StartGate;
   end
 
   always_ff @(posedge CLK_i)

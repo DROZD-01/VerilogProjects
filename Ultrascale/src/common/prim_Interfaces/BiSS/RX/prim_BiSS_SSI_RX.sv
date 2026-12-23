@@ -62,7 +62,7 @@ module prim_BISS_SSI_RX
     input  logic                      SET_SSI_LenMode_i    , // 0 = length from pdu_bits, 1 = discover from the monoflop marker (zero-padded MSBs!)
     input  logic                      SET_Lvl_LaunchSL_i   , // MA level AFTER the edge the slave launches on
     input  logic                      SET_Lvl_MA_Idle_i    , // MA level while idle
-    input  logic [  WIDTH_PDUBIT-1:0] SET_PDUBits_i        , // PDU width (clamped to MAX_PDU_BITS)
+    input  logic [  WIDTH_PDUBIT-1:0] SET_PDUBits_i        , // PDU width
     input  logic [      BV_WIDTH-1:0] SET_Baudrate_i       , // MA speed gear -> MA_BAUD_VAL table below; snapshotted, so speed changes land at frame boundaries
     input  logic [WIDTH_INTFRGAP-1:0] SET_InterFrameGap_i  , // inter-frame gap [ovs ticks]
     input  logic [WIDTH_LIMHALFM-1:0] SET_Limit_HalfMA_i   , // extra MA cycles before TX abort (0 = infinite)
@@ -126,12 +126,12 @@ module prim_BISS_SSI_RX
   
   
   // SL synchronizer
-  (* ASYNC_REG = "TRUE" *) logic [1:0] SL_Resync;
+  (* ASYNC_REG = "TRUE" *) (* syn_maxfan = 16 *) logic [1:0] SL_Resync;
   logic             SL_Sync           ; // 
   
   // Line-delay measurement
-  logic                      Meas_Error       ; // 
-  logic                      Meas_Done        ; // 
+  logic                      Meas_Error       ; // Line-delay measurement failed
+  logic                      Meas_Done        ; // Line-delay measurement finished
   logic                      Meas_Valid       ; // 
   logic [         TAP_W-1:0] TickDelay        ; // Line delay in tick pulses
   
@@ -178,6 +178,7 @@ module prim_BISS_SSI_RX
   logic                      Err_CDM          ; // 
   
   // Frame geometry
+  logic [  WIDTH_PDUBIT-1:0] SET_PDUBits      ; // PDU width (clamped)
   logic [WIDTH_FRAMEBIT-1:0] Set_FrameBits    ; // 
   logic [WIDTH_FRAMEBIT-1:0] SetR_FrameBits   ; // 
   
@@ -186,13 +187,16 @@ module prim_BISS_SSI_RX
   // Configuration: clamp (live) + snapshot at frame acceptance.
   //--------------------------------------------------------------------
   
+  
+  assign SET_PDUBits = (SET_PDUBits_i > MAX_PDUBIT)? MAX_PDUBIT : SET_PDUBits_i;
+  
   always_comb
   begin
     case({SET_InterfaceMode_i, SET_EN_BiSS_CRC_i})
-      2'b00: Set_FrameBits = WIDTH_FRAMEBIT'(SET_PDUBits_i              + 1'd1 + 1'd1); // BiSS, CRC disabled
-      2'b01: Set_FrameBits = WIDTH_FRAMEBIT'(SET_PDUBits_i + VAL_CRCBIT + 1'd1 + 1'd1); // BiSS, CRC enabled
-      2'b10: Set_FrameBits = WIDTH_FRAMEBIT'(SetR_PDUBits                            ); // SSI
-      2'b11: Set_FrameBits = WIDTH_FRAMEBIT'(SetR_PDUBits                            ); // SSI
+      2'b00: Set_FrameBits = WIDTH_FRAMEBIT'(SET_PDUBits              + 2'd2); // BiSS, CRC disabled
+      2'b01: Set_FrameBits = WIDTH_FRAMEBIT'(SET_PDUBits + VAL_CRCBIT + 2'd2); // BiSS, CRC enabled
+      2'b10: Set_FrameBits = WIDTH_FRAMEBIT'(SET_PDUBits                    ); // SSI
+      2'b11: Set_FrameBits = WIDTH_FRAMEBIT'(SET_PDUBits                    ); // SSI
     endcase
   end
   
@@ -228,7 +232,7 @@ module prim_BISS_SSI_RX
       SetR_SSI_LenMode    <= SET_SSI_LenMode_i    ; // 
       SetR_Lvl_LaunchSL   <= SET_Lvl_LaunchSL_i   ; // 
       SetR_Lvl_MA_Idle    <= SET_Lvl_MA_Idle_i    ; // 
-      SetR_PDUBits        <= SET_PDUBits_i        ; // 
+      SetR_PDUBits        <= SET_PDUBits          ; // 
       SetR_FrameBits      <= Set_FrameBits        ; // 
       SetR_Baudrate       <= SET_Baudrate_i       ; // 
       SetR_InterFrameGap  <= SET_InterFrameGap_i  ; // 
@@ -356,7 +360,7 @@ module prim_BISS_SSI_RX
     SL_Sample       = MA_Edge_Del && FR_Active && (MA_Level_Del == SL_Sample_Level);
   end
   
-  prim_BiSS_SSI_Pipeline
+  prim_BiSS_SSI_RX_Pipeline
   #(
     .RAM_LOG2   (MA_DELAY_HP), // History depth = 2^RAM_LOG2 half-period strobes.
     .OVERSAMPLE (OVERSAMPLE )  // Oversampling mode (ticks per bit)
@@ -378,7 +382,7 @@ module prim_BISS_SSI_RX
   // Per-frame round-trip line-delay measurement
   //--------------------------------------------------------------------
   
-  prim_BiSS_SSI_LineDelay
+  prim_BiSS_SSI_RX_LineDelay
   #(
     .TIMEOUT_MA (MAX_MA_DELAY ), // Timeout value (full MA cycle periods)
     .RAM_LOG2   (MA_DELAY_HP  ), // History depth = 2^RAM_LOG2 half-period strobes.
@@ -395,8 +399,8 @@ module prim_BISS_SSI_RX
     .FR_Active_i         (FR_Active         ), // MA clocking in progress
     .MA_RefEdge_i        (MA_RefEdge        ), // Reference edge pulse (BiSS - 2nd rising MA edge; SSI - 1st MA edge)
     .SL_Synched_i        (SL_Sync           ), // 
-    .Meas_Error_o        (Meas_Error        ), // 
-    .Meas_Done_o         (Meas_Done         ), // 
+    .Meas_Error_o        (Meas_Error        ), // Line-delay measurement failed
+    .Meas_Done_o         (Meas_Done         ), // Line-delay measurement finished
     .TickDelay_o         (TickDelay         )  // Line delay in tick pulses
   );
   
@@ -405,7 +409,7 @@ module prim_BISS_SSI_RX
   // TX frame controller / MA generator
   //--------------------------------------------------------------------
   
-  prim_BiSS_SSI_MAGen
+  prim_BiSS_SSI_RX_MAGen
   #(
     .WIDTH_FRAMEBIT (WIDTH_FRAMEBIT ), // Frame length [bits]
     .WIDTH_INTFRGAP (WIDTH_INTFRGAP ), // inter-frame gap [ovs ticks]
@@ -465,7 +469,7 @@ module prim_BISS_SSI_RX
   // extraction. 
   //--------------------------------------------------------------------
   
-  prim_BiSS_SSI_DeserRX
+  prim_BiSS_SSI_RX_Deser
   #(
     .MAX_PDUBIT (MAX_PDUBIT), // Widest process-data payload [bits]
     .VAL_CRCBIT (VAL_CRCBIT)  // BiSS-C CRC width [bits]
@@ -485,8 +489,8 @@ module prim_BISS_SSI_RX
     // Events
     .FR_Launch_i         (FR_Launch         ), // frame start pulse (tick-aligned)
     .FR_Active_i         (FR_Active         ), // TX-side frame in progress
-    .Meas_Error_i        (Meas_Error        ), // line-delay measurement finished
-    .Meas_Done_i         (Meas_Done         ), // line-delay measurement failed
+    .Meas_Error_i        (Meas_Error        ), // Line-delay measurement failed
+    .Meas_Done_i         (Meas_Done         ), // Line-delay measurement finished
     // Input
     .SL_Sample_i         (SL_Sample         ), // one strobe per SL bit, at bit center
     .SL_Synched_i        (SL_Sync           ), // SL line value at the strobe
@@ -508,7 +512,7 @@ module prim_BISS_SSI_RX
   // CDM register-access sequencer
   //--------------------------------------------------------------------
   
-  prim_BiSS_SSI_CDMCtrl_GEN
+  prim_BiSS_SSI_RX_CDMCtrl
   #(
     .WIDTH_CDADDR   (WIDTH_CDADDR ), // 
     .WIDTH_CDDATA   (WIDTH_CDDATA )  // register data payload bits

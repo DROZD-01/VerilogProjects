@@ -20,7 +20,7 @@
 //////////////////////////////////////////////////////////////////////////////////
 
 
-module prim_BiSS_SSI_Pipeline
+module prim_BiSS_SSI_RX_Pipeline
   #(
     parameter  int RAM_LOG2   = 4  , // History depth = 2^RAM_LOG2 half-period strobes.
     parameter  int OVERSAMPLE = 16 , // Oversampling mode (ticks per bit)

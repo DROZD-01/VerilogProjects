@@ -20,7 +20,7 @@
 //////////////////////////////////////////////////////////////////////////////////
 
 
-module prim_BiSS_SSI_MAGen
+module prim_BiSS_SSI_RX_MAGen
   #(
     parameter int WIDTH_FRAMEBIT =   8 , // Frame length [bits]
     parameter int WIDTH_INTFRGAP =  16 , // inter-frame gap [ovs ticks]
@@ -65,9 +65,10 @@ module prim_BiSS_SSI_MAGen
   typedef enum logic [2:0] 
   {
     MF_IDLE    = 3'd0,
-    MF_CDM_DLY = 3'd1,
-    MF_RUN     = 3'd2,
-    MF_GAP     = 3'd3
+    MF_LOAD    = 3'd1,
+    MF_CDM_DLY = 3'd2,
+    MF_RUN     = 3'd3,
+    MF_GAP     = 3'd4
   } mf_state_e;
   
   localparam int MAX_HALF_W = WIDTH_LIMHALFM + 1;
@@ -80,11 +81,21 @@ module prim_BiSS_SSI_MAGen
   logic                      MA_Launched         ; // first MA edge emitted
   logic                      RX_Done_Latch       ; // sticky of RX_FrameDone_i
   logic [WIDTH_INTFRGAP-1:0] InterFrameGap_Count ; // 
+  logic                      CDM_Delay_Requested ; // 
   logic [WIDTH_EXTRTCDM-1:0] Extra_TickCDM_Count ; // 
   logic [WIDTH_LIMTTIMO-1:0] Limit_TickTO_Count  ; // 
   
+  logic                      SetR_InterfaceMode  ; // 
+  logic [WIDTH_FRAMEBIT-1:0] SetR_FrameBits      ; // 
+  logic [WIDTH_INTFRGAP-1:0] SetR_InterFrameGap  ; // 
+  logic [WIDTH_LIMHALFM-1:0] SetR_Limit_HalfMA   ; // 
+  logic [WIDTH_LIMTTIMO-1:0] SetR_Limit_TickTO   ; // 
+  logic [WIDTH_EXTRTCDM-1:0] SetR_Extra_TickCDM  ; // 
+  logic                      SetR_Lvl_MA_Idle    ; // 
+  
   logic MA_NextLevel  ; // MA level AFTER the edge that an HalfPulse_i strobe produces
   logic FR_Accept     ; // frame acceptance (combinational)
+  (* syn_maxfan = 8 *) logic FR_Active;
   
   always_comb
   begin
@@ -92,6 +103,7 @@ module prim_BiSS_SSI_MAGen
     FR_Accept    = (Main_SM == MF_IDLE) && SET_FSM_Enable_i && (REQ_Data_i || REQ_CDM_i);
     FR_Load_o    = FR_Accept;
     FR_IsCDM_o   = FR_Accept && REQ_CDM_i;
+    FR_Active_o  = FR_Active;
   end
   
   //--------------------------------------------------------------------
@@ -121,11 +133,10 @@ module prim_BiSS_SSI_MAGen
   // HalfPulse_i cycle is in progress.
   //--------------------------------------------------------------------
   logic RefEdge_Found;
-  //assign MA_RefEdge_o = RefEdge_Found && ((SET_InterfaceMode_i)? Edge_Launch : (Edge_Positive && (PosEdge_Count == 2'd1)));
   
   always_comb
   begin
-    case(SET_InterfaceMode_i)
+    case(SetR_InterfaceMode)
       1'b0: MA_RefEdge_o = !RefEdge_Found && (Edge_Positive && (PosEdge_Count == 2'd1));
       1'b1: MA_RefEdge_o = !RefEdge_Found && Edge_Launch;
     endcase
@@ -136,7 +147,7 @@ module prim_BiSS_SSI_MAGen
   // saturates the bound (practically infinite); the watchdog is then the
   // only frame limit.
   //--------------------------------------------------------------------
-  assign HalfMA_Max = (SET_Limit_HalfMA_i == 'd0)? '{default:1'b1} : ((SET_FrameBits_i + SET_Limit_HalfMA_i) << 1);
+  assign HalfMA_Max = (SetR_Limit_HalfMA == 'd0)? '{default:1'b1} : ((SetR_FrameBits + SetR_Limit_HalfMA) << 1);
   
   
   always_ff @(posedge CLK_i)
@@ -144,7 +155,17 @@ module prim_BiSS_SSI_MAGen
     if(RST_i) 
     begin
       Main_SM             <= MF_IDLE;
-      MA_o                <= 1'b0;
+      
+      SetR_InterfaceMode  <= 1'b0;
+      SetR_FrameBits      <=  'h0;
+      SetR_InterFrameGap  <=  'h0;
+      SetR_Limit_HalfMA   <=  'h0;
+      SetR_Limit_TickTO   <=  'h0;
+      SetR_Extra_TickCDM  <=  'h0;
+      SetR_Lvl_MA_Idle    <= 1'b1;
+      CDM_Delay_Requested <= 1'b0;
+      
+      MA_o                <= 1'b1;
       HalfMA_Count        <=  'd0;
       PosEdge_Count       <=  'd0;
       InterFrameGap_Count <=  'd0;
@@ -156,7 +177,7 @@ module prim_BiSS_SSI_MAGen
       FR_End_o            <= 1'b0;
       WatchdogExpired_o   <= 1'b0;
       RefEdge_Found       <= 1'b0;
-      FR_Active_o         <= 1'b0;
+      FR_Active           <= 1'b0;
     end 
     else 
     begin
@@ -167,26 +188,39 @@ module prim_BiSS_SSI_MAGen
       case(Main_SM)
         MF_IDLE    :
         begin
-          MA_o <= SET_Lvl_MA_Idle_i;
-          
           if(FR_Accept)
           begin
-            MA_Launched         <= 1'b0;
-            PosEdge_Count       <=  'd0;
-            RefEdge_Found       <= 1'b0;
-            HalfMA_Count        <=  'd0;
-            InterFrameGap_Count <=  'd0;
-            Limit_TickTO_Count  <=  'd0;
-            RX_Done_Latch       <= 1'b0;
-            
-            if(REQ_CDM_i && CDM_Bit_i && (SET_Extra_TickCDM_i != 'd0))
-            begin
-              Extra_TickCDM_Count <= SET_Extra_TickCDM_i;
-              Main_SM             <= MF_CDM_DLY;
-            end
-            else
-              Main_SM             <= MF_RUN;
+            SetR_InterfaceMode  <= SET_InterfaceMode_i;
+            SetR_FrameBits      <= SET_FrameBits_i    ;
+            SetR_InterFrameGap  <= SET_InterFrameGap_i;
+            SetR_Limit_HalfMA   <= SET_Limit_HalfMA_i ;
+            SetR_Limit_TickTO   <= SET_Limit_TickTO_i ;
+            SetR_Extra_TickCDM  <= SET_Extra_TickCDM_i;
+            SetR_Lvl_MA_Idle    <= SET_Lvl_MA_Idle_i  ;
+            CDM_Delay_Requested <= (REQ_CDM_i && CDM_Bit_i)? 1'b1 : 1'b0;
+            Main_SM             <= MF_LOAD            ;
           end
+        end
+        
+        MF_LOAD:
+        begin
+          MA_o <= SetR_Lvl_MA_Idle;
+          
+          MA_Launched         <= 1'b0;
+          PosEdge_Count       <=  'd0;
+          RefEdge_Found       <= 1'b0;
+          HalfMA_Count        <=  'd0;
+          InterFrameGap_Count <=  'd0;
+          Limit_TickTO_Count  <=  'd0;
+          RX_Done_Latch       <= 1'b0;
+          
+          if(CDM_Delay_Requested)
+          begin
+            Extra_TickCDM_Count <= (SET_Extra_TickCDM_i != 'd0)? SetR_Extra_TickCDM : SetR_InterFrameGap;
+            Main_SM             <= MF_CDM_DLY;
+          end
+          else
+            Main_SM             <= MF_RUN;
         end
         
         // -------------------------------------------------------------
@@ -194,7 +228,7 @@ module prim_BiSS_SSI_MAGen
         // counted on the oversampling tick grid.
         MF_CDM_DLY :
         begin
-          MA_o <= SET_Lvl_MA_Idle_i;
+          MA_o <= ~SetR_Lvl_MA_Idle;
           
           if(Extra_TickCDM_Count != 'd0)
           begin
@@ -210,28 +244,28 @@ module prim_BiSS_SSI_MAGen
           RX_Done_Latch <= RX_Done_Latch | RX_FrameDone_i;
           
           // ---- frame watchdog (oversampling ticks; 0 = infinite) ----
-          if((SET_Limit_TickTO_i != 'd0) && (Limit_TickTO_Count >= SET_Limit_TickTO_i))
+          if((SetR_Limit_TickTO != 'd0) && (Limit_TickTO_Count >= SetR_Limit_TickTO))
           begin
             WatchdogExpired_o   <= 1'b1;
             FR_Abort_o          <= 1'b1;
             FR_End_o            <= 1'b1;
-            FR_Active_o         <= 1'b0;
+            FR_Active         <= 1'b0;
             Main_SM             <= MF_GAP;
           end
           else
           begin
-            if(TickPulse_i && (SET_Limit_TickTO_i != 'd0)) Limit_TickTO_Count <= Limit_TickTO_Count + 1'd1;
+            if(TickPulse_i && (SetR_Limit_TickTO != 'd0)) Limit_TickTO_Count <= Limit_TickTO_Count + 1'd1;
             
             if(HalfPulse_i)
             begin
-              if(RX_Done_Latch && (MA_o == SET_Lvl_MA_Idle_i))
+              if(RX_Done_Latch && (MA_o == SetR_Lvl_MA_Idle))
               begin
                 // ---- clean stop: MA already at idle level ----
                 // (no MA toggle at this boundary; the boundary strobe
                 // carries the idle level and is rejected downstream by
                 // the sampling-polarity filter)
                 FR_End_o    <= 1'b1;
-                FR_Active_o <= 1'b0;
+                FR_Active <= 1'b0;
                 Main_SM     <= MF_GAP;
               end
               else
@@ -243,7 +277,7 @@ module prim_BiSS_SSI_MAGen
                 // BiSS ACK reference bookkeeping: count every rising edge
                 // of the frame, the launch edge included (correct for
                 // either idle level - see header).
-                if(MA_NextLevel && ~SET_InterfaceMode_i)
+                if(MA_NextLevel && ~SetR_InterfaceMode)
                   PosEdge_Count <= PosEdge_Count + 1'b1;
                 
                 if(MA_RefEdge_o)
@@ -255,14 +289,14 @@ module prim_BiSS_SSI_MAGen
                   // frame_launch (combinational) is already asserted this
                   // cycle; frame_active rises with this edge.
                   MA_Launched <= 1'b1;
-                  FR_Active_o <= 1'b1;
+                  FR_Active <= 1'b1;
                 end
                 else if(HalfMA_Count >= HalfMA_Max)
                 begin
                   // ---- margin abort (dead / stuck line) ----
                   FR_Abort_o  <= 1'b1;
                   FR_End_o    <= 1'b1;
-                  FR_Active_o <= 1'b0;
+                  FR_Active <= 1'b0;
                   Main_SM     <= MF_GAP;
                 end
               end
@@ -276,9 +310,9 @@ module prim_BiSS_SSI_MAGen
         // ticks by the top level, preserving absolute-time semantics).
         MF_GAP     :
         begin
-          MA_o <= SET_Lvl_MA_Idle_i;
+          MA_o <= SetR_Lvl_MA_Idle;
           
-          if(InterFrameGap_Count < SET_InterFrameGap_i)
+          if((InterFrameGap_Count < SetR_InterFrameGap) && !(REQ_CDM_i && CDM_Bit_i))
           begin
             if(TickPulse_i)
               InterFrameGap_Count <= InterFrameGap_Count + 1'd1;

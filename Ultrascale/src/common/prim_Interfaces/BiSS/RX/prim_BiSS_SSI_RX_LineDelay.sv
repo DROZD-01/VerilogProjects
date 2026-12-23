@@ -20,7 +20,7 @@
 //////////////////////////////////////////////////////////////////////////////////
 
 
-module prim_BiSS_SSI_LineDelay
+module prim_BiSS_SSI_RX_LineDelay
   #(
     parameter  int TIMEOUT_MA = 4  , // Timeout value (full MA cycle periods)
     parameter  int RAM_LOG2   = 4  , // History depth = 2^RAM_LOG2 half-period strobes.
@@ -153,9 +153,13 @@ module prim_BiSS_SSI_LineDelay
             
             Main_SM <= LM_IDLE;
           end 
-          else if (Tap_Timeout || !FR_Active_i) 
+          else if (Tap_Timeout || !FR_Active_i || (SET_InterfaceMode_i && (TickCount >= CNT_W'(OVERSAMPLE)))) 
           begin
-            Meas_Error_o <= 1'b1;           // keep previous tap (top decides)
+            if(SET_InterfaceMode_i) 
+              Meas_Done_o  <= 1'b1;  // keep previous tap
+            else                    
+              Meas_Error_o <= 1'b1;
+            
             Main_SM      <= LM_IDLE;
           end
         end

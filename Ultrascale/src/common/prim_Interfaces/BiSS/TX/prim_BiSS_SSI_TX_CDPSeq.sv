@@ -145,28 +145,28 @@ module prim_BiSS_SSI_TX_CDPSeq
     ST_IGN      // Not addressed / CRC failed / aborted: silent
   } State_t;
   
-  State_t                State     ; // 
-  logic [           4:0] Cnt       ; // Index of the CDM bit ingested at the current timeout
-  logic [           3:0] RspIdx    ; // Read response bit index (DATA/CRC/P)
-  logic [           3:0] AbortCnt  ; // Consecutive CDM='0' counter (14 -> reset to idle)
-  logic                  CTS_q     ; // Control select ('1' - register, '0' - command)
-  logic [           2:0] ID_q      ; // Register recipient ID (ID2 first on the wire)
-  logic [WIDTH_CDSLID-1:0] IDS_q  ; // Linear-select ID (bit 7 = IDS0 = ID 0, first on the wire)
-  logic [           1:0] CMD_q    ; // Command code (bit 1 = CMD1, first on the wire)
-  logic [WIDTH_CDADDR-1:0] ADR_q  ; // Register address (ADR6 first on the wire)
-  logic [           3:0] HCRC_q   ; // Received header CRC (un-inverted)
-  logic [WIDTH_CDDATA-1:0] WDATA_q; // Received write data (DATA7 first on the wire)
-  logic [WIDTH_CDDATA-1:0] RDATA_q; // Latched read data for the response stream
-  logic [           3:0] WCRC_q   ; // Received data CRC (wire polarity)
-  logic                  R_q       ; // Read flag
-  logic                  FirstByte ; // First byte of the access (write S echo must not be delayed)
-  logic [           3:0] SlaveID_q; // Latched own slave ID
-  logic                  CtrlCommEn; // Control communication active (CMD='01' effect)
-  logic                  WCRC_OK   ; // Verified write data CRC
-  logic                  HdrCRC_OK ; // Verified header CRC
-  logic                  SIngest   ; // This timeout ingests a transaction start bit S
-  logic                  Advance   ; // This timeout confirms the master start bit S
-  logic                  NextCDS   ; // CDS bit for the next frame
+  State_t                  State        ; // 
+  logic [             4:0] Cnt          ; // Index of the CDM bit ingested at the current timeout
+  logic [             3:0] RspIdx       ; // Read response bit index (DATA/CRC/P)
+  logic [             3:0] AbortCnt     ; // Consecutive CDM='0' counter (14 -> reset to idle)
+  logic                    CTS_q        ; // Control select ('1' - register, '0' - command)
+  logic [             2:0] ID_q         ; // Register recipient ID (ID2 first on the wire)
+  logic [WIDTH_CDSLID-1:0] IDS_q        ; // Linear-select ID (bit 7 = IDS0 = ID 0, first on the wire)
+  logic [             1:0] CMD_q        ; // Command code (bit 1 = CMD1, first on the wire)
+  logic [WIDTH_CDADDR-1:0] ADR_q        ; // Register address (ADR6 first on the wire)
+  logic [             3:0] HCRC_q       ; // Received header CRC (un-inverted)
+  logic [WIDTH_CDDATA-1:0] WDATA_q      ; // Received write data (DATA7 first on the wire)
+  logic [WIDTH_CDDATA-1:0] RDATA_q      ; // Latched read data for the response stream
+  logic [             3:0] WCRC_q       ; // Received data CRC (wire polarity)
+  logic                    R_q          ; // Read flag
+  logic                    FirstByte    ; // First byte of the access (write S echo must not be delayed)
+  logic [             3:0] SlaveID_q    ; // Latched own slave ID
+  logic                    CtrlCommEn   ; // Control communication active (CMD='01' effect)
+  logic                    WCRC_OK      ; // Verified write data CRC
+  logic                    HdrCRC_OK    ; // Verified header CRC
+  logic                    SIngest      ; // This timeout ingests a transaction start bit S
+  logic                    Advance      ; // This timeout confirms the master start bit S
+  logic                    NextCDS      ; // CDS bit for the next frame
   
   // Broadcast = all IDS bits low; register match = binary ID equal
   logic IsBroadcast;
@@ -174,6 +174,7 @@ module prim_BiSS_SSI_TX_CDPSeq
   
   assign IsBroadcast = (IDS_q == 'd0);
   assign RegSel      = !SlaveID_q[3] && (ID_q == SlaveID_q[2:0]);
+  
   
   //--------------------------------------------------------------------
   // CRC engines
@@ -247,8 +248,11 @@ module prim_BiSS_SSI_TX_CDPSeq
   // Start bit detection and busy-aware advance
   //--------------------------------------------------------------------
   
+  logic ReadyEcho_q ; // S was answered '1' - the NEXT S advances
   assign SIngest = CDM_Bit_i && (State == ST_IDLE || State == ST_IGN);
+  assign Advance = CDM_Bit_i && ReadyEcho_q;
   
+  /*
   always_comb
   begin
     // Read accesses and sequential write bytes may delay the S echo while
@@ -258,6 +262,7 @@ module prim_BiSS_SSI_TX_CDPSeq
     else
       Advance = CDM_Bit_i && (FirstByte || COMM_Rdy_i);
   end
+  */
   
   //--------------------------------------------------------------------
   // CDS response bit (transmitted in the header of the next frame):
@@ -296,7 +301,9 @@ module prim_BiSS_SSI_TX_CDPSeq
         ST_SWAIT:
         begin
           if(Advance)
-            NextCDS = 1'b1; // S echo (delayed while busy)
+            NextCDS = (R_q)? COMM_RData_i[WID-1] : 1'b1; // S echo (delayed while busy)
+          else if(CDM_Bit_i && (ReadyEcho_q || FirstByte || COMM_Rdy_i))
+            NextCDS = 1'b1;
         end
         //-----------------------------------------------
         ST_RDATA:
@@ -337,34 +344,35 @@ module prim_BiSS_SSI_TX_CDPSeq
   begin
     if(RST_i) 
     begin
-      State      <= ST_IDLE;
-      Cnt        <= 5'd0;
-      RspIdx     <= 4'd0;
-      AbortCnt   <= 4'd0;
-      CTS_q      <= 1'b0;
-      ID_q       <= 'd0;
-      IDS_q      <= 'd0;
-      CMD_q      <= 2'd0;
-      ADR_q      <= 'd0;
-      HCRC_q     <= 'd0;
-      WDATA_q    <= 'd0;
-      RDATA_q    <= 'd0;
-      WCRC_q     <= 'd0;
-      R_q        <= 1'b0;
-      FirstByte  <= 1'b1;
-      SlaveID_q  <= 4'd0;
-      CtrlCommEn <= 1'b1;
-      CDS_Bit_o  <= 1'b0;
-      COMM_Req_o <= 1'b0;
-      COMM_Type_o <= 2'd0;
-      COMM_CMD_o <= 2'd0;
-      COMM_Addr_o <= 'd0;
-      COMM_Write_o <= 1'b0;
-      COMM_Data_o <= 'd0;
-      COMM_WStrb_o <= 1'b0;
-      COMM_Reply_o <= 1'b0;
-      Err_CDM_o  <= 1'b0;
-      EN_PDUCH_o <= 1'b1;
+      State         <= ST_IDLE;
+      Cnt           <= 5'd0;
+      RspIdx        <= 4'd0;
+      AbortCnt      <= 4'd0;
+      CTS_q         <= 1'b0;
+      ID_q          <= 'd0;
+      IDS_q         <= 'd0;
+      CMD_q         <= 2'd0;
+      ADR_q         <= 'd0;
+      HCRC_q        <= 'd0;
+      WDATA_q       <= 'd0;
+      RDATA_q       <= 'd0;
+      WCRC_q        <= 'd0;
+      R_q           <= 1'b0;
+      FirstByte     <= 1'b1;
+      SlaveID_q     <= 4'd0;
+      CtrlCommEn    <= 1'b1;
+      CDS_Bit_o     <= 1'b0;
+      COMM_Req_o    <= 1'b0;
+      COMM_Type_o   <= 2'd0;
+      COMM_CMD_o    <= 2'd0;
+      COMM_Addr_o   <= 'd0;
+      COMM_Write_o  <= 1'b0;
+      COMM_Data_o   <= 'd0;
+      COMM_WStrb_o  <= 1'b0;
+      COMM_Reply_o  <= 1'b0;
+      Err_CDM_o     <= 1'b0;
+      EN_PDUCH_o    <= 1'b1;
+      ReadyEcho_q   <= 1'b0;
     end
     else
     begin
@@ -398,10 +406,11 @@ module prim_BiSS_SSI_TX_CDPSeq
             begin
               if(SIngest)
               begin
-                State      <= ST_HDR;
-                Cnt        <= 5'd1;
-                SlaveID_q  <= SetR_SlaveID;
-                FirstByte  <= 1'b1;
+                State       <= ST_HDR;
+                Cnt         <= 5'd1;
+                SlaveID_q   <= SetR_SlaveID;
+                FirstByte   <= 1'b1;
+                ReadyEcho_q <= 1'b0;
               end
             end
             //-----------------------------------------------
@@ -507,11 +516,12 @@ module prim_BiSS_SSI_TX_CDPSeq
             begin
               if(Advance)
               begin
-                FirstByte <= 1'b0;
+                ReadyEcho_q <= 1'b0;
+                FirstByte   <= 1'b0;
                 if(R_q)
                 begin
                   State    <= ST_RDATA; // Read data phase (CRC beat runs on COMM_RData_i)
-                  RspIdx   <= 4'd0;
+                  RspIdx   <= 4'd1;
                   RDATA_q  <= COMM_RData_i;
                 end
                 else
@@ -520,6 +530,10 @@ module prim_BiSS_SSI_TX_CDPSeq
                   Cnt   <= 5'd19;
                 end
               end
+              else if(CDM_Bit_i && (FirstByte || COMM_Rdy_i))
+                ReadyEcho_q <= 1'b1;    // ready: echo '1', advance on the next S
+              else
+                ReadyEcho_q <= 1'b0;    // busy: echo '0'
             end
             //-----------------------------------------------
             ST_RDATA:
